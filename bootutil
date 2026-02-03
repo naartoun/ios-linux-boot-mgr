@@ -1,0 +1,525 @@
+#!/bin/bash
+
+# Autor: Radim Kopunec, xkopunr00
+# Fakulta: FIT, VUT
+# Datum: 6.4.2025
+# @brief Skript v bashi pro manipulaci se systémovými zavaděči
+
+DEFAULT_DIR="/boot/loader/entries"
+CURR_DIR="$DEFAULT_DIR"
+
+
+# Funkce pro výpis položky ve formátu <title> (<version>, <linux>)
+print_list(){
+local files=("$@")
+for f in "${files[@]}" ; do
+	# Ziska posledni hodnotu pro promennou ze souboru
+	title=$(grep -Eo '^title .+' "$f" | tail -n 1 | sed 's/^title //')
+    version=$(grep -Eo '^version .+' "$f" | tail -n 1 | sed 's/^version //')
+    linux=$(grep -Eo '^linux .+' "$f" | tail -n 1 | sed 's/^linux //')
+	initrd=$(grep -Eo '^initrd .+' "$f" | tail -n 1 | sed 's/^initrd //')
+	options=$(grep -Eo '^options .+' "$f" | tail -n 1 | sed 's/^options //')
+
+	# Odstraneni prebytecnych mezer na zacatku
+	title="${title#"${title%%[![:space:]]*}"}"
+	version="${version#"${version%%[![:space:]]*}"}"
+	linux="${linux#"${linux%%[![:space:]]*}"}"
+	initrd="${initrd#"${initrd%%[![:space:]]*}"}"
+	options="${options#"${options%%[![:space:]]*}"}"
+
+	# Kontrola pritomnosti povinnych radku
+	if [ ! -z "$title" ] && [ ! -z "$version" ] && [ ! -z "$linux" ] && [ ! -z "$initrd" ] && [ ! -z "$options" ] ; then
+		# Vypis v danem formatu
+		echo ""$title" ("$version", "$linux")"
+	fi
+done
+}
+
+# Funkce pro výpis výchozí položky
+show_default(){
+	local files=("${CURR_DIR}"/*.conf)
+    local curr_def=""
+	local found=""
+    for f in "${files[@]}" ; do
+        curr_def=$(awk '/^vutfit_default/ {print $2}' "$f" | tail -n 1 | tr -d '\n')
+        if [[ "$curr_def" == "y" ]] ; then
+			found="y"
+            # Pokud je použit parametr -f, zobrazí cestu k položce
+            if [[ "$1" == "-f" ]] ; then
+                echo "$f"
+            # Jinak vypíše celý obsah souboru
+            else
+                cat "$f"
+            fi
+        fi
+    done
+    # Pokud nebyla výchozí položka nalezena, vypíše chybu
+    if [[ "$found" != "y" ]] ; then
+        echo "Error: No default entry found" >&2
+        exit 1
+    fi
+}
+
+# Funkce pro validaci souboru
+validate_file(){
+    local file_to_check="$1"
+    # Ověření, že soubor existuje
+    if [[ ! -e "$file_to_check" ]]; then
+        echo "Error: File $file_to_check does not exist" >&2
+        exit 1
+    fi
+    # Ověření, že soubor je uvnitř adresáře CURR_DIR
+    relat_path=$(realpath --relative-to="$CURR_DIR" "$file_to_check")
+    if [[ "$relat_path" == *"../"* || -z "$relat_path" ]]; then
+        echo "Error: File $file_to_check is not in current working directory" >&2
+        exit 1
+    fi
+    # Ověření, že cesta neobsahuje žádný podadresář
+    if [[ "$relat_path" == *"/"* ]]; then
+        echo "Error: File $file_to_check cannot be located in a sub-directory of $CURR_DIR" >&2
+        exit 1
+    fi
+    # Ověření, že soubor je správného typu .conf
+    if [[ "$relat_path" != *".conf" ]]; then
+        echo "Error: File $file_to_check is not in the expected format (*.conf)" >&2
+        exit 1
+    fi
+}
+
+################ Zpracování argumentů příkazového řádku ###############
+UNPROCESSED_ARGS=()
+PROCESSED_ARGS=()
+start_index=1
+# Vypsání chyby v případě spuštění bez argumentů
+if [ $# -eq 0 ] ; then
+	echo "Error: Expected >0 arguments, got 0 arguments" >&2
+	exit 1
+fi
+
+# -b, nastavení CURR_DIR na hodnotu parametru
+if [ "$1" == "-b" ] ; then
+	# Ověření, že adresář existuje
+	if [[ ! -e "$2" ]]; then
+   		echo "Error: Directory $2 does not exist" >&2
+   		exit 1
+	fi
+	CURR_DIR="$2"
+	start_index=3
+fi
+# Ověření, že uživatel má právo přístupu do adresáře
+if [ ! -x "$CURR_DIR" ] ; then
+    echo "Error: Insufficient permission, cannot access $CURR_DIR" >&2
+    exit 1
+fi
+
+# Zkopírování funkčních argumentů do pole UNPROCESSED_ARGS
+if [[ ! -z "${!start_index}" ]] ; then
+	UNPROCESSED_ARGS=("${@:$start_index}")
+else
+	echo "Error: Expected >0 functional arguments, got 0" >&2
+	exit 1
+fi
+
+# Kontrola argumentů pro funkci list
+start_index=1
+title_regex=""
+kernel_regex=""
+sorting_param=""
+if [ "${UNPROCESSED_ARGS[0]}" == "list" ] ; then
+	PROCESSED_ARGS+=("list")
+	# Prohledání argumentů
+	for ((i=start_index; i<${#UNPROCESSED_ARGS[@]}; i++)) ; do
+		if [ "${UNPROCESSED_ARGS[$i]}" == "-t" ] ; then
+			i=$((i+1))
+			if [ "$i" -lt "${#UNPROCESSED_ARGS[@]}" ] ; then
+				title_regex="${UNPROCESSED_ARGS[$i]}"
+			else
+				echo "Error: Not enough arguments for parameter -t" >&2
+    			exit 1
+			fi
+		elif [ "${UNPROCESSED_ARGS[$i]}" == "-k" ] ; then
+			i=$((i+1))
+			if [ "$i" -lt "${#UNPROCESSED_ARGS[@]}" ] ; then
+				kernel_regex="${UNPROCESSED_ARGS[$i]}"
+			else
+				echo "Error: Not enough arguments for parameter -k" >&2
+    			exit 1
+			fi
+		elif [ "${UNPROCESSED_ARGS[$i]}" == "-f" ] ; then
+			sorting_param="${UNPROCESSED_ARGS[$i]}"
+		elif [ "${UNPROCESSED_ARGS[$i]}" == "-s" ] ; then
+			sorting_param="${UNPROCESSED_ARGS[$i]}"
+		else 
+			echo "Error: Invalid argument \""${UNPROCESSED_ARGS[$i]}"\"" >&2
+    		exit 1
+		fi
+	done
+	# Přiřazení do pole zpracovaných
+	if [ ! -z "$title_regex" ] ; then
+		PROCESSED_ARGS+=("-t")
+		PROCESSED_ARGS+=("$title_regex")
+	fi
+	if [ ! -z "$kernel_regex" ] ; then
+		PROCESSED_ARGS+=("-k")
+		PROCESSED_ARGS+=("$kernel_regex")
+	fi
+	if [ ! -z "$sorting_param" ] ; then
+		PROCESSED_ARGS+=("$sorting_param")
+	fi
+
+# Kontrola argumentů pro funkci remove
+elif [ "${UNPROCESSED_ARGS[0]}" == "remove" ] ; then
+	if [ ${#UNPROCESSED_ARGS[@]} -ne 2 ] ; then
+		echo "Error: Invalid number of arguments" >&2
+		exit 1
+	fi
+	PROCESSED_ARGS+=("remove")
+	PROCESSED_ARGS+=("${UNPROCESSED_ARGS[1]}")
+
+# Kontrola argumentů pro funkci duplicate
+elif [ "${UNPROCESSED_ARGS[0]}" == "duplicate" ] ; then
+	start_index=1
+	kernel_path=""
+	initramfs_path=""
+	new_title=""
+	cmdline_args=()
+	destination=""
+	make_default=""
+	entry_file_path="noefp"
+	PROCESSED_ARGS+=("duplicate")
+	# Prohledání argumentů
+	for ((i=start_index; i<${#UNPROCESSED_ARGS[@]}; i++)) ; do
+		if [ "${UNPROCESSED_ARGS[$i]}" == "-k" ] ; then
+			i=$((i+1))
+			if [ "$i" -lt "${#UNPROCESSED_ARGS[@]}" ] ; then
+				kernel_path="${UNPROCESSED_ARGS[$i]}"
+			else
+				echo "Error: Not enough arguments for parameter -k" >&2
+    			exit 1
+			fi
+		elif [ "${UNPROCESSED_ARGS[$i]}" == "-i" ] ; then
+			i=$((i+1))
+			if [ "$i" -lt "${#UNPROCESSED_ARGS[@]}" ] ; then
+				initramfs_path="${UNPROCESSED_ARGS[$i]}"
+			else
+				echo "Error: Not enough arguments for parameter -i" >&2
+    			exit 1
+			fi
+		elif [ "${UNPROCESSED_ARGS[$i]}" == "-t" ] ; then
+			i=$((i+1))
+			if [ "$i" -lt "${#UNPROCESSED_ARGS[@]}" ] ; then
+				new_title="${UNPROCESSED_ARGS[$i]}"
+			else
+				echo "Error: Not enough arguments for parameter -t" >&2
+    			exit 1
+			fi
+		elif [ "${UNPROCESSED_ARGS[$i]}" == "-a" ] ; then
+			i=$((i+1))
+			if [ "$i" -lt "${#UNPROCESSED_ARGS[@]}" ] ; then
+				cmdline_args+=("-a")
+				cmdline_args+=("${UNPROCESSED_ARGS[$i]}")
+			else
+				echo "Error: Not enough arguments for parameter -a" >&2
+    			exit 1
+			fi
+		elif [ "${UNPROCESSED_ARGS[$i]}" == "-r" ] ; then
+			i=$((i+1))
+			if [ "$i" -lt "${#UNPROCESSED_ARGS[@]}" ] ; then
+				cmdline_args+=("-r")
+				cmdline_args+=("${UNPROCESSED_ARGS[$i]}")
+			else
+				echo "Error: Not enough arguments for parameter -r" >&2
+    			exit 1
+			fi
+		elif [ "${UNPROCESSED_ARGS[$i]}" == "-d" ] ; then
+			i=$((i+1))
+			if [ "$i" -lt "${#UNPROCESSED_ARGS[@]}" ] ; then
+				destination="${UNPROCESSED_ARGS[$i]}"
+			else
+				echo "Error: Not enough arguments for parameter -d" >&2
+    			exit 1
+			fi
+		elif [ "${UNPROCESSED_ARGS[$i]}" == "--make-default" ] ; then
+			make_default="${UNPROCESSED_ARGS[$i]}"
+		else
+			if [[ "$i" -eq "$((${#UNPROCESSED_ARGS[@]} - 1))" ]]; then
+    			entry_file_path="${UNPROCESSED_ARGS[$i]}"
+			else
+    			echo "Error: Invalid argument \""${UNPROCESSED_ARGS[$i]}"\"" >&2
+    			exit 1
+			fi
+		fi
+	done
+	# Přiřazení do pole zpracovaných
+	if [ ! -z "$destination" ] ; then
+		PROCESSED_ARGS+=("-d")
+		PROCESSED_ARGS+=("$destination")
+	fi
+	if [[ "${#cmdline_args[@]}" -gt 0 ]] ; then
+		PROCESSED_ARGS+=("${cmdline_args[@]}")
+	fi
+	if [ ! -z "$kernel_path" ] ; then
+		PROCESSED_ARGS+=("-k")
+		PROCESSED_ARGS+=("$kernel_path")
+	fi
+	if [ ! -z "$initramfs_path" ] ; then
+		PROCESSED_ARGS+=("-i")
+		PROCESSED_ARGS+=("$initramfs_path")
+	fi
+	if [ ! -z "$new_title" ] ; then
+		PROCESSED_ARGS+=("-t")
+		PROCESSED_ARGS+=("$new_title")
+	fi
+	if [ ! -z "$make_default" ] ; then
+		PROCESSED_ARGS+=("$make_default")
+	fi
+	PROCESSED_ARGS+=("$entry_file_path")
+
+# Kontrola argumentů pro funkci show-default
+elif [ "${UNPROCESSED_ARGS[0]}" == "show-default" ] ; then
+	if [ "${#UNPROCESSED_ARGS[@]}" -gt 2 ] ; then
+		echo "Error: Too many arguments" >&2
+		exit 1
+	fi
+	PROCESSED_ARGS+=("show-default")
+	if [ ${#UNPROCESSED_ARGS[@]} -eq 2 ] ; then
+		if [ "${UNPROCESSED_ARGS[1]}" == "-f" ] ; then
+			PROCESSED_ARGS+=("-f")
+		else 
+			echo "Error: Invalid argument" >&2
+			exit 1
+		fi
+	fi
+
+# Kontrola argumentů pro funkci make-default
+elif [ "${UNPROCESSED_ARGS[0]}" == "make-default" ] ; then
+	if [ ${#UNPROCESSED_ARGS[@]} -ne 2 ] ; then
+		echo "Error: Invalid number of arguments" >&2
+		exit 1
+	fi
+	PROCESSED_ARGS+=("make-default")
+	PROCESSED_ARGS+=("${UNPROCESSED_ARGS[1]}")
+else 
+	echo "Error: Invalid command" >&2
+	exit 1
+fi
+############ Konec zpracování argumentů příkazového řádku #############
+#echo "${PROCESSED_ARGS[@]}"
+#exit 0
+
+# Zpracování argumentů list
+process_list(){
+	local args=("$@")
+	FILES=("${CURR_DIR}"/*.conf)
+	IFS=$'\n'
+	for ((i=1; i<${#args[@]}; i++)) ; do
+		# Parametr -t, vypsání položek se zadaným názvem title
+		if [ "${args[$i]}" == "-t" ] ; then
+			i=$((i+1))
+			title_regex="${args[$i]}"
+			t_VALID_FILES=()
+			for f in "${FILES[@]}" ; do
+				curr_title=$(awk '/^title/ {for (j=2; j<=NF; j++) printf "%s ", $j}' "$f")
+				curr_title="${curr_title%?}"
+				if [[ "$curr_title" =~ $title_regex ]] ; then
+					t_VALID_FILES+=("$f")
+				fi
+			done
+			FILES=()
+			FILES=("${t_VALID_FILES[@]}")
+			continue
+		# Parametr -k, vypsání položek se zadaným názvem linux
+		elif [ "${args[$i]}" == "-k" ] ; then
+			i=$((i+1))
+			kernel_regex="${args[$i]}"
+			k_VALID_FILES=()
+			for f in "${FILES[@]}" ; do
+				curr_linux=$(awk '/^linux/ {print $2}' "$f" | tr -d '\n')
+				if [[ "$curr_linux" =~ $kernel_regex ]] ; then
+					k_VALID_FILES+=("$f")
+				fi
+			done
+			FILES=()
+			FILES=("${k_VALID_FILES[@]}")
+			continue
+		# Parametr -f, seřazení položek abecedně
+		elif [ "${args[$i]}" == "-f" ] ; then
+			FILES=($(printf "%s\n" "${FILES[@]}" | sort))
+		# Parametr -s, seřazení položek podle sort-key
+		elif [ "${args[$i]}" == "-s" ] ; then
+			# Zapsání položek i s jejich sort-keys do pole
+			SORTED_FILES=()
+			for f in "${FILES[@]}" ; do
+				sort_key=$(awk '/^sort-key/ {print $2}' "$f" | tr -d '\n')
+				if [ -z "$sort_key" ] ; then
+					sort_key="ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
+				fi
+				SORTED_FILES+=("$sort_key|$f")
+			done
+			# Seřazení položek uvnitř pole podle sort-key, případně abecedně
+			SORTED_FILES=($(for s in "${SORTED_FILES[@]}" ; do echo "$s" ; done | sort -t '|' -k1,1 -k2,2))
+			FILES=()
+			for s in "${SORTED_FILES[@]}" ; do
+				FILES+=("$(echo "$s" | cut -d '|' -f2)")
+			done
+		fi
+	done
+	# Vytiskne odpovídající položky
+	print_list "${FILES[@]}"
+	unset IFS
+}
+
+# Zpracování argumentů duplicate
+process_duplicate(){
+	local args=("$@")
+	ent_file=""
+	dup_file=""
+	# Urceni polozky k duplikovani
+	if [ "${args[-1]}" == "noefp" ] ; then
+		ent_file="$(show_default -f)"
+		if [ -z "$ent_file" ] ; then
+			echo "Error: No default entry" >&2
+			exit 1
+		fi
+	else
+		validate_file "${args[-1]}"
+		ent_file="${args[-1]}"
+	fi
+	# Urceni polozky k ukladani
+	if [ "${args[1]}" == "-d" ] ; then
+		filepath="${args[2]}"
+		filename="${filepath##*/}"
+		touch "$CURR_DIR/$filename"
+		dup_file="$CURR_DIR/$filename"
+	else
+		filename="entry-copy-$(date +%Y%m%d_%H%M%S).conf"
+		dup_file="$CURR_DIR/$filename"
+		touch "$dup_file"
+	fi
+
+	# Zkopirovani entry do dup
+	cp "$ent_file" "$dup_file"
+
+	# Nastaveni vutfit_default v dup_file na n
+	last_def=$(awk '/vutfit_default/ {line=NR} END {print line}' "$dup_file")
+    if [[ -n "$last_def" ]]; then
+        sed -i "${last_def}s/.*/vutfit_default n/" "$dup_file"
+    fi
+
+	# Prikazovy radek jadra
+	options=$(grep -Eo '^options .+' "$dup_file" | tail -n 1 | sed 's/^options //')
+
+	for ((i=1; i < ${#args[@]} - 1; i++)) ; do
+		# Parametr -k, zapsani nove cesty k jadru
+		if [ "${args[$i]}" == "-k" ] ; then
+			i=$((i+1))
+			echo "linux "${args[$i]}"" >> "$dup_file"
+			continue
+		# Parametr -i, zapsani nove cesty k ramdisku
+		elif [ "${args[$i]}" == "-i" ] ; then
+			i=$((i+1))
+			echo "initrd "${args[$i]}"" >> "$dup_file"
+			continue
+		# Parametr -t, zapsani noveho nazvu
+		elif [ "${args[$i]}" == "-t" ] ; then
+			i=$((i+1))
+			echo "title "${args[$i]}"" >> "$dup_file"
+			continue
+		# Parametr --make-default, nastaveni polozky na vychozi
+		elif [ "${args[$i]}" == "--make-default" ] ; then
+			process_make_default "$dup_file"
+			continue
+		# Parametr -a, pridani prikazu, pokud tam neni
+		elif [ "${args[$i]}" == "-a" ] ; then
+			i=$((i+1))
+			echo "$options"
+			if [[ ! "$options" =~ (^|[[:space:]])"${args[$i]}"($|[[:space:]]) ]]; then
+    			options="options $options ${args[$i]}"
+				last_def=$(grep -n "^options " "$dup_file" | tail -n 1 | cut -d: -f1)
+				if [ -n "$last_def" ] ; then
+					sed -i "${last_def}s|^.*$|$options|" "$dup_file"
+				else
+					 echo "$options" >> "$dup_file"
+				fi
+			fi
+			continue
+		# Parametr -r, odstraneni prikazu, pokud tam je
+		elif [ "${args[$i]}" == "-r" ] ; then
+			i=$((i+1))
+			if [[ "$options" =~ (^|[[:space:]])"${args[$i]}"($|[[:space:]]) ]]; then
+    			options=$(echo "$options" | sed "s/\b${args[$i]}\b//g")
+				options="options $options"
+				last_def=$(grep -n "^options " "$dup_file" | tail -n 1 | cut -d: -f1)
+				if [ -n "$last_def" ] ; then
+					sed -i "${last_def}s|^.*$|$options|" "$dup_file"
+				else
+					 echo "$options" >> "$dup_file"
+				fi
+			fi
+			continue
+		fi
+	done
+}
+
+# Zpracovani argumentu make-default
+process_make_default(){
+	FILES=("${CURR_DIR}"/*.conf)
+	# Ověření, že položka je validní
+	validate_file "$1"
+	# Vymazání atributu y u všech souborů v CURR_DIR
+	for f in "${FILES[@]}" ; do
+		last_def=$(awk '/vutfit_default/ {line=NR} END {print line}' "$f")
+    	if [[ -n "$last_def" ]]; then
+        	sed -i "${last_def}s/.*/vutfit_default n/" "$f"
+    	fi
+	done
+	# Nastavení vutfit_default u zadané položky na y
+    new_def=$(awk '/^vutfit_default/ {print $2}' "$1" | tr -d '\n')
+	if [[ -z "$new_def" ]] ; then
+		echo "vutfit_default y" >> "$1"
+	elif [[ "$new_def" != "y" ]] ; then
+		line_num=$(awk '/vutfit_default/ {print NR}' "$1")
+		sed -i "${line_num}s/.*/vutfit_default y/" "$1"
+	fi
+}
+
+
+################### Provádění příkazů a tisk ###################
+# list, výpis položek podle parametrů
+if [ "${PROCESSED_ARGS[0]}" == "list" ] ; then
+	process_list "${PROCESSED_ARGS[@]}"
+
+# remove, odstraní všechny položky se zadaným title
+elif [ "${PROCESSED_ARGS[0]}" == "remove" ] ; then
+	FILES=("${CURR_DIR}"/*.conf)
+	IFS=$'\n'
+	title_regex="${PROCESSED_ARGS[1]}"
+	# Vyhledání položek k vymazání
+	RM_FILES=()
+	for f in "${FILES[@]}" ; do
+		curr_title=$(awk '/^title/ {for (j=2; j<=NF; j++) printf "%s ", $j}' "$f")
+		curr_title="${curr_title%?}"
+		if [[ "$curr_title" =~ $title_regex ]] ; then
+			RM_FILES+=("$f")
+		fi
+	done
+	# Vymazání položek
+	for r in "${RM_FILES[@]}" ; do
+		rm -f "$r"
+	done
+	unset IFS
+
+# duplicate, duplikuje položku zavaděče
+elif [ "${PROCESSED_ARGS[0]}" == "duplicate" ] ; then
+	process_duplicate "${PROCESSED_ARGS[@]}"
+
+# show-default, zobrazí výchozí položku (pokud existuje)
+elif [ "${PROCESSED_ARGS[0]}" == "show-default" ] ; then
+	show_default "${PROCESSED_ARGS[1]}"
+	
+# make-default, nastaví danou položku v CURR_DIR (pokud existuje) jako výchozí
+elif [ "${PROCESSED_ARGS[0]}" == "make-default" ] ; then
+	process_make_default "${PROCESSED_ARGS[1]}"
+fi
+
+################### Konec provadeni prikazu ###################
